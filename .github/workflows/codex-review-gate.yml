@@ -4,7 +4,7 @@
 name: codex-review-enforcement
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed, edited]
   issue_comment:
     types: [created, edited, deleted]
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
   issues: read
   statuses: write
 concurrency:
-  group: codex-review-gate-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || 'bootstrap' }}
+  group: codex-review-gate-${{ github.repository }}
   cancel-in-progress: false
 jobs:
   evaluate-codex-review:
@@ -27,7 +27,14 @@ jobs:
         with:
           script: |
             // This file is inlined into the workflow, never loaded from a pull request.
-            function evaluate(comments, headSha, draft = false) {
+            function hasBaseChange(events) {
+              return events.some(event => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event.event));
+            }
+            
+            function evaluate(comments, headSha, draft = false, baseChanged = false) {
+              // Codex binds the head SHA, not the reviewed base identity. Even completion
+              // after a retarget cannot prove an already-running review used the new base.
+              if (baseChanged) return { state: 'failure', description: 'Base branch changed; open a new PR for a fresh Codex review.' };
               if (draft) return { state: 'pending', description: 'Draft PR: mark ready, then wait for Codex review.' };
               const trusted = comments.filter(c =>
                 c.user?.id === 199175422 && c.user?.login === 'chatgpt-codex-connector[bot]' &&
@@ -52,45 +59,79 @@ jobs:
               return { state: 'success', description: 'Codex completed review of this commit with no findings.' };
             }
             
+            function snapshot(prs) {
+              return JSON.stringify(prs.map(p => [p.number, p.head.sha, Boolean(p.draft), p.base?.ref, p.base?.sha])
+                .sort((a, b) => a[0] - b[0]));
+            }
+            
+            function aggregate(results) {
+              const failure = results.find(r => r.state === 'failure');
+              if (failure) return failure;
+              if (!results.length || results.some(r => r.state !== 'success')) return { state: 'pending', description: 'Every open PR sharing this commit needs a clean review.' };
+              return { state: 'success', description: 'Every open PR sharing this commit has a clean Codex review.' };
+            }
+            
             async function runGate(github, context, core) {
               const { owner, repo } = context.repo;
               const event = context.payload;
-              let numbers;
-              if (context.eventName === 'workflow_dispatch') {
-                numbers = (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 })).map(p => p.number);
-              } else if (event.pull_request) {
-                numbers = [event.pull_request.number];
-              } else if (event.issue?.pull_request) {
-                numbers = [event.issue.number];
-              } else return;
-              for (const pull_number of numbers) {
-                // A fresh head is fetched before evaluation and immediately before writing.
-                // New commits have no successful status and therefore remain blocked.
-                let written = false;
-                for (let attempt = 0; attempt < 3; attempt++) {
-                  const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
-                  if (pr.state !== 'open') { written = true; break; }
-                  await github.rest.repos.createCommitStatus({
-                    owner, repo, sha: pr.head.sha, context: 'Codex review gate',
-                    state: 'pending', description: 'Rechecking authenticated Codex review evidence.',
-                    target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`
-                  });
-                  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
-                  const result = evaluate(comments, pr.head.sha, pr.draft);
-                  const { data: current } = await github.rest.pulls.get({ owner, repo, pull_number });
-                  if (current.state !== 'open') { written = true; break; }
-                  if (current.head.sha !== pr.head.sha || current.draft !== pr.draft) continue;
-                  await github.rest.repos.createCommitStatus({
-                    owner, repo, sha: current.head.sha, context: 'Codex review gate',
-                    ...result,
-                    target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`
-                  });
-                  core.info(`#${pull_number}: ${current.head.sha} => ${result.state}`);
-                  written = true;
-                  break;
+              if (context.eventName !== 'workflow_dispatch' && !event.pull_request && !event.issue?.pull_request) return;
+              const target_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+              const write = (sha, result) => github.rest.repos.createCommitStatus({
+                owner, repo, sha, context: 'Codex review gate', ...result, target_url
+              });
+              const listOpen = () => github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+              // Commit statuses are shared by all PRs using the same SHA. Never issue an
+              // independent per-PR result that could overwrite another PR's failed review.
+              // All event types also share one repository-wide workflow concurrency group.
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const prs = await listOpen();
+                const groups = new Map();
+                for (const pr of prs) {
+                  if (!groups.has(pr.head.sha)) groups.set(pr.head.sha, []);
+                  groups.get(pr.head.sha).push(pr);
                 }
-                if (!written) throw new Error(`PR #${pull_number} kept changing; no successful status was issued.`);
+                for (const sha of groups.keys()) {
+                  await write(sha, { state: 'pending', description: 'Rechecking all PRs sharing this commit.' });
+                }
+                const results = new Map();
+                const histories = new Map();
+                for (const [sha, sharing] of groups) {
+                  const reviews = [];
+                  for (const pr of sharing) {
+                    const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                      owner, repo, issue_number: pr.number, per_page: 100
+                    });
+                    const baseChanged = hasBaseChange(timeline);
+                    histories.set(pr.number, baseChanged);
+                    const comments = await github.paginate(github.rest.issues.listComments, {
+                      owner, repo, issue_number: pr.number, per_page: 100
+                    });
+                    reviews.push(evaluate(comments, sha, pr.draft, baseChanged));
+                  }
+                  results.set(sha, aggregate(reviews));
+                }
+                // Membership, head, base and draft changes invalidate the entire snapshot.
+                // Re-fetch immediately before each final status: another group's API calls
+                // must not create an unchecked interval before this group's successful write.
+                let changed = false;
+                for (const [sha, result] of results) {
+                  const latest = await listOpen();
+                  if (snapshot(latest) !== snapshot(prs)) { changed = true; break; }
+                  // A retarget-and-revert can leave the same base/head snapshot. The native
+                  // timeline preserves that change, including on later comment/dispatch runs.
+                  for (const pr of groups.get(sha)) {
+                    const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                      owner, repo, issue_number: pr.number, per_page: 100
+                    });
+                    if (hasBaseChange(timeline) !== histories.get(pr.number)) { changed = true; break; }
+                  }
+                  if (changed) break;
+                  await write(sha, result);
+                  core.info(`${sha}: ${groups.get(sha).map(p => '#' + p.number).join(', ')} => ${result.state}`);
+                }
+                if (!changed) return;
               }
+              throw new Error('Open PR membership or heads kept changing; no stable review result was issued.');
             }
             
             await runGate(github, context, core);
